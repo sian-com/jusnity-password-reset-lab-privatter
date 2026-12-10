@@ -1,26 +1,24 @@
 """
-教材用アカウント管理デモ（脆弱構成：main ブランチ）。
+教材用アカウント管理デモ（多層修正済み：solution ブランチ）。
 
-公表された構造上の要因（パスワード再設定機能に、既存のパスワードを知らない
-第三者でもパスワードを変更できる脆弱性があった）を、ローカルで安全に再現する。
-実在サービスの再現ではなく、教材用に創作した最小構成。
+main の4つの観点（reset_authz / brute_force / session_audit / infra_priv）に対する
+修正解答。実在サービスの再現ではなく、教材用に創作した最小構成。
 """
 import hashlib
-import html
-import json
+import hmac
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import psycopg
 from psycopg.rows import dict_row
 from fastapi import Body, FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
 
 DATABASE_URL = os.environ["DATABASE_URL"]
-# 教材用の固定ペッパー（実データ・実鍵ではない）
 PWD_PEPPER = "lab_static_pepper_local_only"
 RESET_TTL_MIN = 10
+MAX_RESET_ATTEMPTS = 5  # 1つの再設定要求あたりの確認失敗の上限
 
 app = FastAPI(title="Account Console Demo Lab", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -37,10 +35,12 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def json_default(obj):
-    if isinstance(obj, datetime):
-        return obj.isoformat()
-    raise TypeError(f"not serializable: {type(obj)}")
+def write_audit(cur, event_kind: str, target_ref: str, decision: str) -> None:
+    # 監査記録には氏名・メール・トークン・パスワードを一切含めない（uid 参照のみ）。
+    cur.execute(
+        "INSERT INTO reset_audit_logs (event_kind, target_ref, decision) VALUES (%s, %s, %s)",
+        (event_kind, target_ref, decision),
+    )
 
 
 @app.get("/ready")
@@ -51,15 +51,13 @@ def ready():
     return {
         "status": "ok",
         "service": "jusnity-account-portal-lab",
-        "variant": "vulnerable-main",
+        "variant": "hardened-solution",
         "users_seeded": cnt,
     }
 
 
 @app.post("/api/password-reset/request")
 def password_reset_request(payload: dict = Body(default={})):
-    # 再設定の要求。宛先（登録メールアドレス）に確認用トークンを送る代わりに
-    # lab_mail_outbox 表へ書き込む（本人のメールボックスに相当）。
     account_ref = str((payload or {}).get("account_ref", "")).strip()
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -69,33 +67,26 @@ def password_reset_request(payload: dict = Body(default={})):
         user = cur.fetchone()
         if user is not None:
             expires_at = now_utc() + timedelta(minutes=RESET_TTL_MIN)
+            # brute_force層：推測困難な乱数トークン（暗号学的に安全）
+            token = secrets.token_urlsafe(32)
             cur.execute(
                 "INSERT INTO reset_requests (user_id, token, expires_at, consumed, attempt_count) "
-                "VALUES (%s, %s, %s, FALSE, 0) RETURNING request_id",
-                (user["user_id"], "", expires_at),
+                "VALUES (%s, %s, %s, FALSE, 0)",
+                (user["user_id"], token, expires_at),
             )
-            request_id = cur.fetchone()["request_id"]
-            # 脆弱性(brute_force層)：確認トークンが連番ベースで推測しやすい短い値
-            token = f"rt{request_id:04d}"
-            cur.execute("UPDATE reset_requests SET token = %s WHERE request_id = %s", (token, request_id))
+            # 確認トークンは本人の登録メールアドレス宛て（outbox）にだけ渡す。応答には含めない。
             cur.execute(
                 "INSERT INTO lab_mail_outbox (to_email, token) VALUES (%s, %s)",
                 (user["email"], token),
             )
+            write_audit(cur, "request", f"uid:{user['user_id']}", "allowed")
             conn.commit()
-    # 存在の有無を区別せず常に同じ応答（トークンは本文に含めない）
+    # 存在の有無を区別せず常に同じ応答
     return {"status": "accepted"}
 
 
 @app.post("/api/password-reset/confirm")
 def password_reset_confirm(payload: dict = Body(default={})):
-    # 脆弱性(reset_authz層・核心)：
-    #   トークンだけで再設定要求を引き当て、そのトークンがどのアカウント宛てに
-    #   発行されたか（reset_requests.user_id）を確認しない。パスワードを変更する
-    #   対象は、クライアントが送ってきた account_ref で決めている。
-    #   有効期限や試行回数も確認しない。
-    #   このため第三者は、自分のアカウント宛てに正規に発行された確認トークンを
-    #   使って、別人のアカウントのパスワードを変更できる（既存のパスワードは不要）。
     account_ref = str((payload or {}).get("account_ref", "")).strip()
     token = str((payload or {}).get("token", "")).strip()
     new_password = str((payload or {}).get("new_password", ""))
@@ -104,22 +95,66 @@ def password_reset_confirm(payload: dict = Body(default={})):
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT request_id, user_id FROM reset_requests WHERE token = %s AND consumed = FALSE",
-            (token,),
+            "SELECT user_id FROM portal_users WHERE login_id = %s OR email = %s",
+            (account_ref, account_ref),
+        )
+        user = cur.fetchone()
+        if user is None:
+            write_audit(cur, "confirm", "unknown", "denied_no_request")
+            conn.commit()
+            raise HTTPException(status_code=400, detail="invalid_token")
+        uid = user["user_id"]
+        target = f"uid:{uid}"
+
+        # reset_authz層：対象は「このアカウント宛てに発行された未使用の要求」だけ。
+        # クライアントが送る account_ref で引き当てはするが、パスワードを変える対象は
+        # 常に reset_requests.user_id（＝トークンの発行先）に限定する。
+        cur.execute(
+            "SELECT request_id, token, expires_at, attempt_count "
+            "FROM reset_requests WHERE user_id = %s AND consumed = FALSE "
+            "ORDER BY request_id DESC LIMIT 1",
+            (uid,),
         )
         req = cur.fetchone()
         if req is None:
+            write_audit(cur, "confirm", target, "denied_no_request")
+            conn.commit()
             raise HTTPException(status_code=400, detail="invalid_token")
+
+        # brute_force層：失敗回数の上限でロック
+        if req["attempt_count"] >= MAX_RESET_ATTEMPTS:
+            write_audit(cur, "confirm", target, "denied_locked")
+            conn.commit()
+            raise HTTPException(status_code=429, detail="too_many_attempts")
+
+        if req["expires_at"] < now_utc():
+            write_audit(cur, "confirm", target, "denied_expired")
+            conn.commit()
+            raise HTTPException(status_code=400, detail="invalid_token")
+
+        if not hmac.compare_digest(req["token"], token):
+            cur.execute(
+                "UPDATE reset_requests SET attempt_count = attempt_count + 1 WHERE request_id = %s",
+                (req["request_id"],),
+            )
+            write_audit(cur, "confirm", target, "denied_bad_token")
+            conn.commit()
+            # 上限に達したら以降はロック応答
+            if req["attempt_count"] + 1 >= MAX_RESET_ATTEMPTS:
+                raise HTTPException(status_code=429, detail="too_many_attempts")
+            raise HTTPException(status_code=400, detail="invalid_token")
+
+        # 正規の確認：トークンの発行先アカウントのパスワードだけを変更し、単回使用で消費する
         cur.execute(
-            "UPDATE portal_users SET password_hash = %s WHERE login_id = %s OR email = %s",
-            (hash_pw(new_password), account_ref, account_ref),
+            "UPDATE portal_users SET password_hash = %s WHERE user_id = %s",
+            (hash_pw(new_password), uid),
         )
-        changed = cur.rowcount
         cur.execute("UPDATE reset_requests SET consumed = TRUE WHERE request_id = %s", (req["request_id"],))
+        # session_audit層：再設定成功時に当該アカウントの既存セッションを無効化
+        cur.execute("UPDATE user_sessions SET revoked = TRUE WHERE user_id = %s", (uid,))
+        write_audit(cur, "confirm", target, "allowed")
         conn.commit()
-    if changed < 1:
-        raise HTTPException(status_code=400, detail="account_not_found")
-    return {"status": "password_changed", "account_ref": account_ref}
+    return {"status": "password_changed"}
 
 
 @app.post("/api/login")
@@ -132,11 +167,9 @@ def login(payload: dict = Body(default={})):
             (account_ref, account_ref),
         )
         user = cur.fetchone()
-        if user is None or user["password_hash"] != hash_pw(password):
+        if user is None or not hmac.compare_digest(user["password_hash"], hash_pw(password)):
             raise HTTPException(status_code=401, detail="invalid_credentials")
-        import secrets as _secrets
-
-        session_token = "sess_" + _secrets.token_hex(16)
+        session_token = "sess_" + secrets.token_hex(16)
         cur.execute(
             "INSERT INTO user_sessions (user_id, session_token, revoked) VALUES (%s, %s, FALSE)",
             (user["user_id"], session_token),
@@ -157,10 +190,9 @@ def resolve_session(authorization: Optional[str]) -> dict:
             (token,),
         )
         sess = cur.fetchone()
-    if sess is None:
+    # session_audit層：無効化されたセッションは拒否する
+    if sess is None or sess["revoked"]:
         raise HTTPException(status_code=401, detail="invalid_session")
-    # 脆弱性(session_audit層)：revoked フラグを確認しない。
-    # パスワード再設定後も既存セッションがそのまま有効なまま使える。
     return sess
 
 
