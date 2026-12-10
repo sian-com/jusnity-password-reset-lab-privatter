@@ -66,6 +66,19 @@ def password_reset_request(payload: dict = Body(default={})):
         )
         user = cur.fetchone()
         if user is not None:
+            # brute_force層（アカウント単位のロック）：直近の未使用要求がロック中（失敗上限に
+            # 達し、かつ期限内）なら、新しいトークンを発行しない。新しい要求で失敗回数を
+            # 数え直してロックを回避できないようにする。
+            cur.execute(
+                "SELECT attempt_count, expires_at FROM reset_requests "
+                "WHERE user_id = %s AND consumed = FALSE ORDER BY request_id DESC LIMIT 1",
+                (user["user_id"],),
+            )
+            latest = cur.fetchone()
+            if latest is not None and latest["attempt_count"] >= MAX_RESET_ATTEMPTS and latest["expires_at"] >= now_utc():
+                write_audit(cur, "request", f"uid:{user['user_id']}", "denied_locked")
+                conn.commit()
+                return {"status": "accepted"}
             expires_at = now_utc() + timedelta(minutes=RESET_TTL_MIN)
             # brute_force層：推測困難な乱数トークン（暗号学的に安全）
             token = secrets.token_urlsafe(32)

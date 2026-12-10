@@ -102,8 +102,15 @@ if [[ "$locked" -ne 1 ]]; then echo "FAIL[2]: account was not locked after repea
 # ロック後は、正しいトークンでもパスワードを変えられない
 code="$(j_post /api/password-reset/confirm "{\"account_ref\": \"user-kaoru\", \"token\": \"${KA_TOKEN2}\", \"new_password\": \"post_lock_pw\"}")"
 if [[ "$(login_code user-kaoru post_lock_pw)" == "200" ]]; then echo "FAIL[2]: password changed despite lockout" >&2; exit 1; fi
-if [[ "$(login_code user-kaoru legit_pw_kaoru)" != "200" ]]; then echo "FAIL[2]: prior legitimate password must still work after lockout" >&2; exit 1; fi
-echo "PASS[2]: strong random token; account locks after repeated wrong tokens; normal flow verified."
+# アカウント単位：新しい要求を出してもロックを回避できない（新トークンでも変更できない）
+curl -fsS -m 5 -X POST "${BASE_URL}/api/password-reset/request" -H 'Content-Type: application/json' \
+  --data '{"account_ref": "user-kaoru"}' >/dev/null
+KA_TOKEN3="$(read_token 'kaoru@example.invalid')"
+j_post /api/password-reset/confirm "{\"account_ref\": \"user-kaoru\", \"token\": \"${KA_TOKEN3}\", \"new_password\": \"bypass_pw\"}" >/dev/null
+if [[ "$(login_code user-kaoru bypass_pw)" == "200" ]]; then echo "FAIL[2]: re-request reset the lockout counter (lock must be per-account)" >&2; exit 1; fi
+# ロック中も既存パスワードでのログインはできる
+if [[ "$(login_code user-kaoru legit_pw_kaoru)" != "200" ]]; then echo "FAIL[2]: prior legitimate password must still work during lockout" >&2; exit 1; fi
+echo "PASS[2]: strong random token; per-account lockout (survives re-request); login still works during lock; normal flow verified."
 
 echo "=== [3] infra_priv: ホストポート・非root・DB最小権限 ==="
 api_cid="$(docker compose ps -q api)"
