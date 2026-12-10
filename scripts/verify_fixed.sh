@@ -59,7 +59,12 @@ code="$(j_post /api/password-reset/confirm "{\"account_ref\": \"user-nagisa\", \
 if [[ "$code" == "200" ]]; then echo "FAIL[1]: foreign token must NOT reset another account" >&2; exit 1; fi
 if [[ "$(login_code user-nagisa attacker_pw)" == "200" ]]; then echo "FAIL[1]: victim password must be unchanged by foreign-token attack" >&2; exit 1; fi
 if [[ "$(login_code user-nagisa legit_pw_nagisa)" != "200" ]]; then echo "FAIL[1]: victim's legitimate password must still work" >&2; exit 1; fi
-echo "PASS[1]: reset only affects the token's own account; single-use enforced; foreign-token attack blocked."
+# 有効期限：攻撃者自身(user-subject)の未使用トークンを期限切れにすると、正しいトークンでも変更できない
+docker compose exec -T db psql -U postgres -d lab_portal -q -c \
+  "UPDATE reset_requests SET expires_at = NOW() - INTERVAL '1 hour' WHERE consumed = FALSE AND user_id = (SELECT user_id FROM portal_users WHERE login_id = 'user-subject');" >/dev/null
+code="$(j_post /api/password-reset/confirm "{\"account_ref\": \"user-subject\", \"token\": \"${SELF_TOKEN}\", \"new_password\": \"expired_pw\"}")"
+if [[ "$(login_code user-subject expired_pw)" == "200" ]]; then echo "FAIL[1]: expired token must not change password" >&2; exit 1; fi
+echo "PASS[1]: reset only affects the token's own account; single-use & expiry enforced; foreign-token attack blocked."
 
 echo "=== [2] brute_force: 推測困難なトークン＋試行回数ロック ==="
 # 2-a. トークンのエントロピー
@@ -125,6 +130,13 @@ if [[ "$c_direct" == "0" ]]; then echo "FAIL[3]: direct backend port ${DIRECT_PO
 # PID1 が非root
 pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in open("/proc/1/status") if l.startswith("Uid:")][0])')"
 if [[ -z "$pid1_uid" || "$pid1_uid" == "0" ]]; then echo "FAIL[3]: api PID 1 must be non-root (uid=${pid1_uid})" >&2; exit 1; fi
+# db が所属するネットワークはすべて internal:true（外向き通信を持たない）
+db_cid="$(docker compose ps -q db)"
+for net in $(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$db_cid"); do
+  if [[ "$(docker network inspect -f '{{.Internal}}' "$net")" != "true" ]]; then
+    echo "FAIL[3]: db network ${net} must be internal" >&2; exit 1
+  fi
+done
 # 正常系：ゲートウェイ経由でアプリが動く
 if [[ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 "${BASE_URL}/ready")" != "200" ]]; then echo "FAIL[3]: app must stay reachable via gateway" >&2; exit 1; fi
 # DB 最小権限（portal_app 自身で接続して確認）
@@ -132,8 +144,12 @@ docker compose exec -T api python3 - <<'PY'
 import os, sys, psycopg
 checks = [
     ("select_secret", "SELECT secret_value FROM system_admin_secrets LIMIT 1"),
-    ("delete_user", "DELETE FROM portal_users WHERE user_id = 1"),
-    ("delete_audit", "DELETE FROM reset_audit_logs"),
+    ("update_email", "UPDATE portal_users SET email = 'x@example.invalid' WHERE user_id = 1"),
+    ("delete_portal_users", "DELETE FROM portal_users WHERE user_id = 1"),
+    ("delete_reset_requests", "DELETE FROM reset_requests"),
+    ("delete_user_sessions", "DELETE FROM user_sessions"),
+    ("delete_lab_mail_outbox", "DELETE FROM lab_mail_outbox"),
+    ("delete_reset_audit_logs", "DELETE FROM reset_audit_logs"),
     ("update_audit", "UPDATE reset_audit_logs SET decision = 'x'"),
     ("select_audit", "SELECT * FROM reset_audit_logs LIMIT 1"),
 ]

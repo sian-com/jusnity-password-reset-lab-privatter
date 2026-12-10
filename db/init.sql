@@ -63,7 +63,8 @@ INSERT INTO system_admin_secrets (secret_key, secret_value) VALUES
     ('internal_signing_pepper', 'lab_dummy_internal_value_do_not_expose');
 
 -- infra_priv層：最小権限。portal_app には下記だけを許可し、それ以外は既定どおり不許可。
-GRANT SELECT, UPDATE ON portal_users TO portal_app;        -- 認証照合とパスワード更新のみ（DELETE なし）
+GRANT SELECT ON portal_users TO portal_app;                -- 認証照合に必要
+GRANT UPDATE (password_hash) ON portal_users TO portal_app; -- 更新は password_hash 列だけ（email/login_id/DELETE は不可）
 GRANT SELECT, INSERT, UPDATE ON reset_requests TO portal_app;
 GRANT SELECT, INSERT, UPDATE ON user_sessions TO portal_app;
 GRANT INSERT ON lab_mail_outbox TO portal_app;             -- 送付のみ（アプリは読まない）
