@@ -29,6 +29,13 @@ CREATE TABLE reset_requests (
     attempt_count INTEGER NOT NULL DEFAULT 0
 );
 
+-- brute_force層：確認失敗の回数とロック期限をアカウント単位で持つ（再設定要求の行とは独立）。
+CREATE TABLE reset_lockouts (
+    user_id INTEGER PRIMARY KEY REFERENCES portal_users(user_id),
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ
+);
+
 CREATE TABLE user_sessions (
     session_id SERIAL PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES portal_users(user_id),
@@ -63,10 +70,11 @@ INSERT INTO system_admin_secrets (secret_key, secret_value) VALUES
     ('internal_signing_pepper', 'lab_dummy_internal_value_do_not_expose');
 
 -- infra_priv層：最小権限。portal_app には下記だけを許可し、それ以外は既定どおり不許可。
-GRANT SELECT ON portal_users TO portal_app;                -- 認証照合に必要
+GRANT SELECT ON portal_users TO portal_app;                -- 認証照合に必要（行ロック FOR UPDATE/SHARE は下の列 UPDATE 権で取れる）
 GRANT UPDATE (password_hash) ON portal_users TO portal_app; -- 更新は password_hash 列だけ（email/login_id/DELETE は不可）
 GRANT SELECT, INSERT, UPDATE ON reset_requests TO portal_app;
 GRANT SELECT, INSERT, UPDATE ON user_sessions TO portal_app;
+GRANT SELECT, INSERT, UPDATE ON reset_lockouts TO portal_app;
 GRANT INSERT ON lab_mail_outbox TO portal_app;             -- 送付のみ（アプリは読まない）
 GRANT INSERT ON reset_audit_logs TO portal_app;            -- 追記専用（SELECT/UPDATE/DELETE なし）
 -- system_admin_secrets へはいかなる権限も付与しない（SELECT は 42501 で拒否される）。
