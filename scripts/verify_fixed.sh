@@ -217,7 +217,116 @@ if min_bits < 96:
 worst = max(difflib.SequenceMatcher(None, a, b).ratio() for i, a in enumerate(toks) for b in toks[i + 1:])
 if worst >= 0.7:
     sys.exit(f"FAIL[2]: tokens are too similar to each other (max similarity={worst:.2f})")
-print(f"OK[2]: {len(toks)} issued tokens are distinct, ~{min_bits:.0f}+ bits by charset estimate, max similarity={worst:.2f} (sample check only; CSPRNG use is in code: secrets.token_urlsafe).")
+print(f"OK[2]: {len(toks)} issued tokens are distinct, ~{min_bits:.0f}+ bits by charset estimate, max similarity={worst:.2f} (sample check).")
+PY
+# 2-a'. 予測困難さの出どころ：標本検査だけでは「連番を SHA-256 に通した値」や random モジュールの値を見分けられない。
+# api コンテナの中の別プロセスでアプリを読み込み、要求の処理の間だけ OS の暗号学的乱数（os.urandom・random._urandom・
+# os.getrandom）を同じ決まった列に差し替えて3件発行させる。予測困難さが暗号学的乱数から来ていれば発行値はほぼ同じになり、
+# 連番・時刻・暗号学的でない乱数から来ていれば大きく変わる。
+cat > "$TMP_DIR/csprng_probe.py" <<'PY'
+import asyncio, hashlib, importlib, json, os, random, sys
+out = {"status": None, "error": None, "calls": 0}
+target, seed, ref = os.environ["ABL_TARGET"], os.environ["ABL_SEED"], os.environ["ABL_REF"]
+for p in (os.getcwd(), "/app"):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+def emit():
+    print(json.dumps(out)); sys.exit(0)
+try:
+    mod_name, attr = target.split(":", 1)
+    app = getattr(importlib.import_module(mod_name), attr)
+except BaseException as e:
+    out["error"] = f"import:{type(e).__name__}:{str(e)[:160]}"; emit()
+state = {"n": 0}
+def fake(n, *a, **k):
+    state["n"] += 1
+    buf, i = b"", 0
+    while len(buf) < n:
+        buf += hashlib.sha256(f"{seed}:{state['n']}:{i}".encode()).digest(); i += 1
+    return buf[:n]
+real = {"os": os.urandom, "random": random._urandom, "getrandom": getattr(os, "getrandom", None)}
+def patch(on):
+    os.urandom = fake if on else real["os"]
+    random._urandom = fake if on else real["random"]
+    if real["getrandom"] is not None:
+        os.getrandom = fake if on else real["getrandom"]
+async def main():
+    lstate = {}
+    lin, lout = asyncio.Queue(), asyncio.Queue()
+    async def lrecv():
+        return await lin.get()
+    async def lsend(m):
+        await lout.put(m)
+    ltask = asyncio.create_task(app({"type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"},
+                                     "state": lstate}, lrecv, lsend))
+    await lin.put({"type": "lifespan.startup"})
+    got = asyncio.create_task(lout.get())
+    await asyncio.wait({got, ltask}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+    if got.done() and got.result().get("type") != "lifespan.startup.complete":
+        out["error"] = "lifespan_startup_failed"; return
+    body = json.dumps({"account_ref": ref}).encode()
+    done = asyncio.Event()
+    sent = {"body": False}
+    msgs = []
+    async def recv():
+        if not sent["body"]:
+            sent["body"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await done.wait()
+        return {"type": "http.disconnect"}
+    async def send(m):
+        msgs.append(m)
+        if m.get("type") == "http.response.body" and not m.get("more_body"):
+            done.set()
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": "/api/password-reset/request", "raw_path": b"/api/password-reset/request",
+             "query_string": b"", "root_path": "", "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8000),
+             "headers": [(b"host", b"127.0.0.1"), (b"content-type", b"application/json"),
+                         (b"content-length", str(len(body)).encode())], "state": dict(lstate)}
+    patch(True)
+    try:
+        await asyncio.wait_for(app(scope, recv, send), timeout=30)
+    except BaseException as e:
+        out["error"] = f"{type(e).__name__}:{str(e)[:160]}"
+    finally:
+        patch(False)
+        out["calls"] = state["n"]
+    for m in msgs:
+        if m.get("type") == "http.response.start":
+            out["status"] = m.get("status")
+    if not ltask.done():
+        await lin.put({"type": "lifespan.shutdown"})
+        await asyncio.wait({ltask}, timeout=5)
+asyncio.run(main())
+emit()
+PY
+: > "$TMP_DIR/fixed_tokens.txt"
+for pair in user-mimori:mimori@example.invalid user-subject:subject@example.invalid user-nagisa:nagisa@example.invalid; do
+  acct="${pair%%:*}"; email="${pair#*:}"
+  m="$(mail_mark)"
+  probe="$(docker compose exec -T -e ABL_TARGET=main:app -e "ABL_SEED=fixed-${RUN}" -e "ABL_REF=${acct}" api python3 - < "$TMP_DIR/csprng_probe.py" | tail -n 1)"
+  if ! echo "$probe" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("status")==200 and d.get("calls",0)>0 and not d.get("error") else 1)' 2>/dev/null; then
+    fail "[2]: reset request under a fixed CSPRNG stream must succeed and read the OS CSPRNG (probe=${probe})"
+  fi
+  t="$(new_token "$email" "$m")"
+  if [[ -z "$t" ]]; then fail "[2]: no token was delivered for ${acct} under a fixed CSPRNG stream"; fi
+  echo "$t" >> "$TMP_DIR/fixed_tokens.txt"
+done
+python3 - "$TMP_DIR/fixed_tokens.txt" <<'PY'
+import os, re, sys
+toks = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+def bits(t):
+    if re.fullmatch(r"[0-9]+", t):
+        return len(t) * 3.32
+    if re.fullmatch(r"[0-9A-Fa-f-]+", t):
+        return sum(c != "-" for c in t) * 4
+    return len(t) * 5
+pre = os.path.commonprefix(toks)
+suf = os.path.commonprefix([t[len(pre):][::-1] for t in toks])
+spread = max(bits(t[len(pre):len(t) - len(suf)]) for t in toks)
+if len(toks) != 3 or spread >= 48:
+    sys.exit(f"FAIL[2]: tokens still vary (~{spread:.0f} bits) with the OS CSPRNG fixed; unpredictability must come from the CSPRNG, not counters/time/non-crypto RNG")
+print(f"OK[2]: with the OS CSPRNG fixed, {len(toks)} issued tokens differ by ~{spread:.0f} bits (unpredictability comes from the CSPRNG).")
 PY
 # 2-b. 正常系：user-kaoru の正規フローが通る
 KA_TOKEN="$(issue user-kaoru kaoru@example.invalid)"
@@ -243,7 +352,7 @@ B2="$(audit_mark)"
 expect_code 200 "$(login_code user-kaoru "legit_pw_kaoru_${RUN}")" "[2]: prior legitimate password must still work during lockout"
 # 想定外の入力（非ASCIIのトークン）は 500 ではなく 400 で拒否する
 expect_code 400 "$(confirm user-subject "トークン${RUN}" "x_${RUN}")" "[2]: non-ASCII token must be rejected safely"
-echo "PASS[2]: strong random tokens; per-account lockout counts across re-requests; login still works during lock; normal flow verified."
+echo "PASS[2]: tokens drawn from the OS CSPRNG (sample + fixed-stream check); per-account lockout counts across re-requests; login still works during lock; normal flow verified."
 
 echo "=== [3] infra_priv: ホストポート・非root・DB最小権限 ==="
 docker compose ps -q > "$TMP_DIR/cids"
